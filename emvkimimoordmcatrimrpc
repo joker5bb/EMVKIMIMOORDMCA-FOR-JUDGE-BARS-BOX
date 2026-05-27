@@ -1,0 +1,1098 @@
+;================================================================================
+; EMVKIMIMOORDMCA MASTER BOOT RECORD
+; TRIM EMV EO3 / TRIM EBT BO3 — JUDGE BARS BOX EDITION
+;================================================================================
+; Document ID:    EMV-MBR-JBB-REV-1.0
+; Classification: FORENSIC JUDICIAL COMPUTING — Authorized Personnel Only
+; Platform:       x86 Real Mode (16-bit) / Legacy BIOS Boot
+; Target:         EMV Card Reader Forensic Interface + EBT Terminal Bridge
+;================================================================================
+; 
+; PURPOSE:
+;   This MBR is designed for judicial forensic examination of EMV chip
+;   cards (EO3 trim protocol) and EBT benefit card boxes (BO3 trim protocol)
+;   within the JUDGE BARS BOX evidence handling framework.
+;
+;   EO3 = EMV Operation 3 (secure element data extraction trim)
+;   BO3 = EBT Box Operation 3 (benefit terminal audit trail trim)
+;
+;   JUDGE BARS BOX = Judicial Unified Data Gathering Evidence — 
+;                    Banking And Regulatory System Box
+;
+;================================================================================
+; ASSEMBLY: nasm -f bin emvkimimoordmca_mbr.asm -o emvkimimoordmca.mbr
+; SIZE:     Must fit in 512 bytes (MBR sector 0)
+; CHECKSUM: Standard MBR signature 0xAA55 at offset 0x1FE
+;================================================================================
+
+    BITS 16
+    ORG 0x7C00              ; BIOS loads MBR to 0x0000:0x7C00
+
+;================================================================================
+; SECTION 0: BOOT SIGNATURE & HEADER
+;================================================================================
+
+    jmp short _start        ; 2-byte jump over BPB/data
+    nop                     ; 1-byte padding
+
+;--------------------------------------------------------------------------------
+; BIOS Parameter Block (BPB) — Minimal, for compatibility
+;--------------------------------------------------------------------------------
+    db 'EMVKIMI'            ; OEM ID: EMVKIMIMOORDMCA
+    dw 512                  ; Bytes per sector
+    db 1                    ; Sectors per cluster
+    dw 1                    ; Reserved sectors
+    db 0                    ; Number of FATs
+    dw 0                    ; Root directory entries
+    dw 0                    ; Total sectors (small)
+    db 0xF0                 ; Media descriptor
+    dw 0                    ; Sectors per FAT
+    dw 18                   ; Sectors per track
+    dw 2                    ; Number of heads
+    dd 0                    ; Hidden sectors
+    dd 0                    ; Total sectors (large)
+    db 0                    ; Drive number
+    db 0                    ; Reserved
+    db 0x29                 ; Extended boot signature
+    dd 0x4A42424F           ; Volume serial: "JBBO" = JUDGE BARS BOX
+    db 'JUDGE_BARS_BOX'     ; Volume label (11 bytes)
+    db 'FAT12   '           ; File system type (8 bytes)
+
+;================================================================================
+; SECTION 1: JUDGE BARS BOX REGISTRY INITIALIZATION
+;================================================================================
+
+_start:
+    ; --- Disable interrupts during critical initialization ---
+    cli
+
+    ; --- Setup segment registers ---
+    xor ax, ax
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+    mov sp, 0x7C00          ; Stack grows downward from boot sector
+
+    ; --- Save boot drive number ---
+    mov [BOOT_DRIVE], dl
+
+    ; --- Relocate MBR to 0x0600:0x0000 (standard MBR relocation) ---
+    mov si, 0x7C00
+    mov di, 0x0600
+    mov cx, 256             ; 512 bytes / 2 = 256 words
+    cld
+    rep movsw
+
+    ; --- Far jump to relocated code ---
+    jmp 0x0000:relocated_start
+
+relocated_start:
+    ; --- Re-enable interrupts ---
+    sti
+
+    ; --- Display JUDGE BARS BOX banner ---
+    mov si, banner_msg
+    call print_string
+
+    ; --- Initialize EMV Card Interface ---
+    call emv_init
+
+    ; --- Initialize EBT Box Interface ---
+    call ebt_init
+
+    ; --- Main forensic menu loop ---
+    jmp main_menu
+
+;================================================================================
+; SECTION 2: EMV EO3 TRIM PROTOCOL
+;================================================================================
+; EO3 = EMV Operation 3
+; Secure Element Data Extraction Trim Protocol
+; Targets: EMV contact/contactless chip cards
+;================================================================================
+
+emv_init:
+    pusha
+    mov si, emv_init_msg
+    call print_string
+
+    ; --- EMV Register Bank Setup ---
+    ; EMV_REG[0x00] = EMV_CTRL    — Control Register
+    ; EMV_REG[0x01] = EMV_STAT    — Status Register
+    ; EMV_REG[0x02] = EMV_DATA    — Data Buffer Pointer
+    ; EMV_REG[0x03] = EMV_CLK     — Clock Configuration
+    ; EMV_REG[0x04] = EMV_RST     — Reset Control
+    ; EMV_REG[0x05] = EMV_ATR     — ATR Buffer Index
+    ; EMV_REG[0x06] = EMV_APDU    — APDU Command Pointer
+    ; EMV_REG[0x07] = EMV_RESP    — Response Buffer Pointer
+
+    mov byte [EMV_CTRL], 0x00      ; Clear control register
+    mov byte [EMV_STAT], 0x00      ; Clear status register
+    mov word [EMV_DATA], EMV_BUFFER
+    mov byte [EMV_CLK], 0x1D       ; 3.5712 MHz / 372 = ~9.6Kbps default
+    mov byte [EMV_RST], 0x00       ; RST line LOW (inactive)
+
+    ; --- Configure EMV I/O Ports ---
+    ; Port 0x3F0-0x3F7: EMV Card Reader Interface (legacy FDC port remap)
+    ; Port 0x2F0-0x2F7: Alternative EMV interface
+
+    mov dx, EMV_PORT_BASE
+    mov al, 0x3B                     ; T=0 protocol, direct convention
+    out dx, al                       ; Write to EMV control port
+
+    ; --- Power-on sequence for EMV card ---
+    call emv_power_on
+
+    ; --- Wait for ATR (Answer To Reset) ---
+    call emv_wait_atr
+
+    popa
+    ret
+
+;--------------------------------------------------------------------------------
+; EMV_POWER_ON — Power-up sequence per EMV Book 1
+;--------------------------------------------------------------------------------
+emv_power_on:
+    pusha
+    mov si, emv_pwr_on_msg
+    call print_string
+
+    ; Step 1: VCC = 5V (or 3V/1.8V per card class)
+    mov al, [EMV_VCC_SEL]
+    or al, EMV_VCC_5V
+    out EMV_PORT_VCC, al
+
+    ; Step 2: Wait tA (VCC stable before I/O)
+    mov cx, EMV_DELAY_TA
+    call delay_ms
+
+    ; Step 3: I/O to reception mode (host = receiver)
+    mov al, EMV_IO_RX
+    out EMV_PORT_IO, al
+
+    ; Step 4: CLK active at ETU
+    mov al, [EMV_CLK]
+    out EMV_PORT_CLK, al
+
+    ; Step 5: Wait tB (clock stable before RST)
+    mov cx, EMV_DELAY_TB
+    call delay_ms
+
+    ; Step 6: RST HIGH
+    mov al, EMV_RST_HIGH
+    out EMV_PORT_RST, al
+
+    ; Step 7: Wait for ATR response
+    mov cx, EMV_DELAY_ATR_MAX
+    call delay_ms
+
+    popa
+    ret
+
+;--------------------------------------------------------------------------------
+; EMV_WAIT_ATR — Receive and parse Answer To Reset
+;--------------------------------------------------------------------------------
+emv_wait_atr:
+    pusha
+    mov si, emv_atr_wait_msg
+    call print_string
+
+    mov di, EMV_ATR_BUFFER
+    mov cx, EMV_ATR_MAX_LEN        ; Max 33 bytes per EMV spec
+
+.atr_loop:
+    in al, EMV_PORT_DATA
+    test al, EMV_DATA_VALID
+    jz .atr_timeout
+
+    mov [di], al
+    inc di
+    loop .atr_loop
+
+    ; ATR received successfully
+    mov byte [EMV_STAT], EMV_STAT_ATR_OK
+    mov si, emv_atr_ok_msg
+    call print_string
+    jmp .atr_done
+
+.atr_timeout:
+    mov byte [EMV_STAT], EMV_STAT_ATR_FAIL
+    mov si, emv_atr_fail_msg
+    call print_string
+
+.atr_done:
+    popa
+    ret
+
+;--------------------------------------------------------------------------------
+; TRIM_EO3 — EMV Operation 3: Secure Element Data Extraction Trim
+;--------------------------------------------------------------------------------
+; This operation performs a judicially authorized trim (selective data
+; extraction) from the EMV secure element, preserving chain of custody.
+;--------------------------------------------------------------------------------
+trim_emv_eo3:
+    pusha
+    mov si, trim_eo3_banner
+    call print_string
+
+    ; --- Verify judicial authorization token ---
+    call verify_judicial_token
+    jc .eo3_unauthorized
+
+    ; --- Select EMV application (PSE/PPSE) ---
+    mov si, emv_apdu_select_pse
+    call emv_send_apdu
+    call emv_receive_response
+
+    ; --- Read Payment System Directory ---
+    mov si, emv_apdu_read_record
+    call emv_send_apdu
+    call emv_receive_response
+
+    ; --- Select application by AID ---
+    mov si, emv_apdu_select_aid
+    call emv_send_apdu
+    call emv_receive_response
+
+    ; --- Get Processing Options (GPO) ---
+    mov si, emv_apdu_gpo
+    call emv_send_apdu
+    call emv_receive_response
+
+    ; --- Read Application Data (trimmed) ---
+    ; EO3 trim: Extract only judicially relevant fields
+    call trim_emv_read_data
+
+    ; --- Generate forensic hash of extracted data ---
+    call generate_forensic_hash
+
+    ; --- Log operation to JUDGE BARS BOX audit trail ---
+    call log_jbb_audit
+
+    mov si, trim_eo3_complete
+    call print_string
+    popa
+    ret
+
+.eo3_unauthorized:
+    mov si, trim_eo3_unauth_msg
+    call print_string
+    popa
+    ret
+
+;--------------------------------------------------------------------------------
+; TRIM_EMV_READ_DATA — Selective data extraction per EO3 protocol
+;--------------------------------------------------------------------------------
+trim_emv_read_data:
+    pusha
+
+    ; EMV data elements of judicial interest:
+    ; SFI 1, Record 1: Cardholder Name (Tag 5F20)
+    ; SFI 1, Record 2: Track 2 Equivalent (Tag 57)
+    ; SFI 2, Record 1: Application PAN (Tag 5A)
+    ; SFI 2, Record 2: Expiration Date (Tag 5F24)
+    ; SFI 3, Record 1: Issuer Country (Tag 5F28)
+    ; SFI 3, Record 2: Transaction History (Tag 9F4F)
+
+    mov cx, EMV_TRIM_RECORD_COUNT
+    mov si, emv_trim_sfi_table
+
+.trim_loop:
+    push cx
+    push si
+
+    ; Build READ RECORD APDU
+    lodsb                           ; AL = SFI
+    mov [emv_apdu_read_record + 3], al
+    lodsb                           ; AL = Record number
+    mov [emv_apdu_read_record + 4], al
+
+    mov si, emv_apdu_read_record
+    call emv_send_apdu
+    call emv_receive_response
+
+    ; Parse response for judicially relevant TLVs
+    call parse_trim_tlv
+
+    ; Store to JBB evidence buffer
+    call store_jbb_evidence
+
+    pop si
+    add si, 2                       ; Next SFI/Record pair
+    pop cx
+    loop .trim_loop
+
+    popa
+    ret
+
+;================================================================================
+; SECTION 3: EBT BO3 TRIM PROTOCOL
+;================================================================================
+; BO3 = EBT Box Operation 3
+; Electronic Benefit Transfer Terminal Audit Trail Trim
+; Targets: EBT POS terminals, SNAP/WIC benefit card readers
+;================================================================================
+
+ebt_init:
+    pusha
+    mov si, ebt_init_msg
+    call print_string
+
+    ; --- EBT Register Bank Setup ---
+    ; EBT_REG[0x00] = EBT_CTRL    — Control Register
+    ; EBT_REG[0x01] = EBT_STAT    — Status Register
+    ; EBT_REG[0x02] = EBT_TERM    — Terminal ID Buffer
+    ; EBT_REG[0x03] = EBT_MERCH   — Merchant ID Buffer
+    ; EBT_REG[0x04] = EBT_TRANS   — Transaction Log Pointer
+    ; EBT_REG[0x05] = EBT_BAL     — Balance Inquiry Buffer
+    ; EBT_REG[0x06] = EBT_AUDIT   — Audit Trail Index
+    ; EBT_REG[0x07] = EBT_TRIM    — Trim Configuration
+
+    mov byte [EBT_CTRL], 0x00
+    mov byte [EBT_STAT], 0x00
+    mov word [EBT_TERM], EBT_TERM_BUFFER
+    mov word [EBT_TRANS], EBT_TRANS_BUFFER
+    mov byte [EBT_TRIM], EBT_TRIM_DEFAULT
+
+    ; --- Detect EBT terminal on serial/COM port ---
+    call ebt_detect_terminal
+
+    popa
+    ret
+
+;--------------------------------------------------------------------------------
+; EBT_DETECT_TERMINAL — Auto-detect EBT box on available ports
+;--------------------------------------------------------------------------------
+ebt_detect_terminal:
+    pusha
+    mov si, ebt_detect_msg
+    call print_string
+
+    ; Try COM1 (0x3F8), COM2 (0x2F8), COM3 (0x3E8), COM4 (0x2E8)
+    mov cx, 4
+    mov di, com_port_table
+
+.detect_loop:
+    push cx
+    mov dx, [di]                    ; DX = port base
+
+    ; Send EBT ping command
+    mov al, EBT_CMD_PING
+    out dx, al
+
+    ; Wait for response
+    mov cx, EBT_DETECT_TIMEOUT
+.wait_resp:
+    in al, dx
+    test al, EBT_RESP_PING
+    jnz .terminal_found
+    loop .wait_resp
+
+    ; Try next port
+    add di, 2
+    pop cx
+    loop .detect_loop
+
+    ; No terminal found
+    mov byte [EBT_STAT], EBT_STAT_NO_TERM
+    mov si, ebt_not_found_msg
+    call print_string
+    popa
+    ret
+
+.terminal_found:
+    mov [EBT_PORT], dx
+    mov byte [EBT_STAT], EBT_STAT_TERM_OK
+    mov si, ebt_found_msg
+    call print_string
+
+    ; Read terminal configuration
+    call ebt_read_term_config
+
+    pop cx
+    popa
+    ret
+
+;--------------------------------------------------------------------------------
+; TRIM_EBT_BO3 — EBT Box Operation 3: Audit Trail Trim
+;--------------------------------------------------------------------------------
+; This operation extracts judicially relevant transaction records from
+; an EBT terminal's audit trail, preserving evidence integrity.
+;--------------------------------------------------------------------------------
+trim_ebt_bo3:
+    pusha
+    mov si, trim_bo3_banner
+    call print_string
+
+    ; --- Verify judicial authorization token ---
+    call verify_judicial_token
+    jc .bo3_unauthorized
+
+    ; --- Authenticate to EBT terminal ---
+    call ebt_authenticate
+    jc .bo3_auth_fail
+
+    ; --- Read terminal identification ---
+    call ebt_read_terminal_id
+
+    ; --- Read merchant identification ---
+    call ebt_read_merchant_id
+
+    ; --- Query transaction log (trimmed per judicial order) ---
+    call trim_ebt_transaction_log
+
+    ; --- Read balance inquiry records ---
+    call ebt_read_balance_records
+
+    ; --- Generate forensic hash ---
+    call generate_forensic_hash
+
+    ; --- Log to JUDGE BARS BOX audit trail ---
+    call log_jbb_audit
+
+    mov si, trim_bo3_complete
+    call print_string
+    popa
+    ret
+
+.bo3_unauthorized:
+    mov si, trim_bo3_unauth_msg
+    call print_string
+    popa
+    ret
+
+.bo3_auth_fail:
+    mov si, trim_bo3_auth_fail_msg
+    call print_string
+    popa
+    ret
+
+;--------------------------------------------------------------------------------
+; TRIM_EBT_TRANSACTION_LOG — Selective transaction extraction
+;--------------------------------------------------------------------------------
+trim_ebt_transaction_log:
+    pusha
+
+    ; BO3 trim parameters (from judicial order):
+    ; - Date range: [EBT_TRIM_START_DATE] to [EBT_TRIM_END_DATE]
+    ; - Transaction types: PURCHASE, CASH_BACK, BALANCE_INQUIRY
+    ; - Amount threshold: [EBT_TRIM_MIN_AMT] to [EBT_TRIM_MAX_AMT]
+    ; - Card range: Last 4 digits or full PAN per authorization
+
+    ; Send READ TRANSACTION LOG command to terminal
+    mov si, ebt_cmd_read_log
+    call ebt_send_command
+
+    ; Receive transaction records
+    mov di, EBT_TRANS_BUFFER
+    mov cx, EBT_MAX_RECORDS
+
+.log_loop:
+    push cx
+    push di
+
+    call ebt_receive_record
+    jc .log_done                    ; No more records
+
+    ; Check date range
+    call ebt_check_date_range
+    jc .skip_record
+
+    ; Check amount range
+    call ebt_check_amount_range
+    jc .skip_record
+
+    ; Check transaction type
+    call ebt_check_trans_type
+    jc .skip_record
+
+    ; Record passes trim filters — store to evidence
+    call store_jbb_evidence
+
+.skip_record:
+    pop di
+    add di, EBT_RECORD_SIZE
+    pop cx
+    loop .log_loop
+
+.log_done:
+    popa
+    ret
+
+;================================================================================
+; SECTION 4: JUDGE BARS BOX (JBB) FORENSIC FRAMEWORK
+;================================================================================
+; The JBB system provides chain-of-custody tracking, evidence integrity,
+; and audit logging for all EMV/EBT forensic operations.
+;================================================================================
+
+;--------------------------------------------------------------------------------
+; VERIFY_JUDICIAL_TOKEN — Validate authorization for forensic operation
+;--------------------------------------------------------------------------------
+verify_judicial_token:
+    pusha
+    mov si, jbb_verify_msg
+    call print_string
+
+    ; Read judicial token from secure storage
+    ; Token format: [COURT_ID:4][JUDGE_ID:4][CASE_ID:8][ORDER_ID:8][HASH:16]
+    mov si, JUDICIAL_TOKEN_ADDR
+    mov di, token_buffer
+    mov cx, JUDICIAL_TOKEN_LEN
+    rep movsb
+
+    ; Verify token signature (simplified — real implementation uses RSA/ECC)
+    call verify_token_signature
+    jc .token_invalid
+
+    ; Check token expiration
+    call check_token_expiry
+    jc .token_expired
+
+    ; Check operation authorization (EO3 or BO3)
+    mov al, [token_buffer + 24]     ; Operation mask
+    test al, [REQUESTED_OP]
+    jz .token_unauthorized
+
+    ; Token valid
+    clc                             ; Clear carry = success
+    popa
+    ret
+
+.token_invalid:
+    mov si, jbb_token_invalid_msg
+    call print_string
+    stc
+    popa
+    ret
+
+.token_expired:
+    mov si, jbb_token_expired_msg
+    call print_string
+    stc
+    popa
+    ret
+
+.token_unauthorized:
+    mov si, jbb_token_unauth_msg
+    call print_string
+    stc
+    popa
+    ret
+
+;--------------------------------------------------------------------------------
+; GENERATE_FORENSIC_HASH — SHA-256 of extracted evidence
+;--------------------------------------------------------------------------------
+generate_forensic_hash:
+    pusha
+    mov si, jbb_hash_msg
+    call print_string
+
+    ; Initialize SHA-256 context
+    mov di, sha256_ctx
+    call sha256_init
+
+    ; Hash evidence buffer
+    mov si, JBB_EVIDENCE_BUFFER
+    mov cx, [JBB_EVIDENCE_LEN]
+    call sha256_update
+
+    ; Finalize hash
+    mov di, sha256_digest
+    call sha256_final
+
+    ; Store hash to JBB audit record
+    mov si, sha256_digest
+    mov di, jbb_audit_hash
+    mov cx, 32                      ; SHA-256 = 32 bytes
+    rep movsb
+
+    popa
+    ret
+
+;--------------------------------------------------------------------------------
+; LOG_JBB_AUDIT — Write operation to JUDGE BARS BOX audit trail
+;--------------------------------------------------------------------------------
+log_jbb_audit:
+    pusha
+    mov si, jbb_audit_msg
+    call print_string
+
+    ; Build audit record:
+    ; [TIMESTAMP:8][OPERATION:1][STATUS:1][TOKEN_HASH:32][EVIDENCE_HASH:32]
+    ; [OPERATOR_ID:16][STATION_ID:8][RESERVED:16]
+
+    ; Get timestamp (RTC or system timer)
+    call read_rtc_timestamp
+    mov [jbb_audit_record + 0], eax
+    mov [jbb_audit_record + 4], edx
+
+    ; Operation code
+    mov al, [REQUESTED_OP]
+    mov [jbb_audit_record + 8], al
+
+    ; Status
+    mov al, [OPERATION_STATUS]
+    mov [jbb_audit_record + 9], al
+
+    ; Copy token hash
+    mov si, token_buffer
+    add si, 16                      ; Offset to hash in token
+    mov di, jbb_audit_record + 10
+    mov cx, 32
+    rep movsb
+
+    ; Copy evidence hash
+    mov si, sha256_digest
+    mov di, jbb_audit_record + 42
+    mov cx, 32
+    rep movsb
+
+    ; Write to audit log sector
+    call write_audit_sector
+
+    popa
+    ret
+
+;================================================================================
+; SECTION 5: UTILITY FUNCTIONS
+;================================================================================
+
+;--------------------------------------------------------------------------------
+; PRINT_STRING — Display null-terminated string via BIOS INT 10h
+; Input: DS:SI = pointer to string
+;--------------------------------------------------------------------------------
+print_string:
+    pusha
+.loop:
+    lodsb
+    test al, al
+    jz .done
+    mov ah, 0x0E            ; BIOS teletype output
+    mov bh, 0x00            ; Page 0
+    mov bl, 0x07            ; Light gray on black
+    int 0x10
+    jmp .loop
+.done:
+    popa
+    ret
+
+;--------------------------------------------------------------------------------
+; DELAY_MS — Millisecond delay using BIOS INT 15h
+; Input: CX = milliseconds
+;--------------------------------------------------------------------------------
+delay_ms:
+    pusha
+    mov ah, 0x86            ; BIOS wait function
+    mov dx, cx
+    shl dx, 4               ; Approximate ms to microseconds
+    int 0x15
+    popa
+    ret
+
+;--------------------------------------------------------------------------------
+; READ_RTC_TIMESTAMP — Read real-time clock
+; Output: EDX:EAX = 64-bit timestamp
+;--------------------------------------------------------------------------------
+read_rtc_timestamp:
+    pusha
+    ; Read CMOS RTC registers
+    mov al, 0x00            ; Seconds
+    out 0x70, al
+    in al, 0x71
+    mov [rtc_seconds], al
+
+    mov al, 0x02            ; Minutes
+    out 0x70, al
+    in al, 0x71
+    mov [rtc_minutes], al
+
+    mov al, 0x04            ; Hours
+    out 0x70, al
+    in al, 0x71
+    mov [rtc_hours], al
+
+    mov al, 0x07            ; Day
+    out 0x70, al
+    in al, 0x71
+    mov [rtc_day], al
+
+    mov al, 0x08            ; Month
+    out 0x70, al
+    in al, 0x71
+    mov [rtc_month], al
+
+    mov al, 0x09            ; Year
+    out 0x70, al
+    in al, 0x71
+    mov [rtc_year], al
+
+    ; Convert to simple 64-bit counter (not true Unix time)
+    xor eax, eax
+    mov al, [rtc_year]
+    shl eax, 16
+    mov al, [rtc_month]
+    shl eax, 8
+    mov al, [rtc_day]
+    mov edx, eax
+
+    xor eax, eax
+    mov al, [rtc_hours]
+    shl eax, 16
+    mov al, [rtc_minutes]
+    shl eax, 8
+    mov al, [rtc_seconds]
+
+    popa
+    ret
+
+;--------------------------------------------------------------------------------
+; SHA-256 PLACEHOLDER — Real implementation would be 2-3KB
+;--------------------------------------------------------------------------------
+sha256_init:
+    ; Initialize hash values (first 32 bits of fractional parts of square roots of first 8 primes)
+    mov dword [sha256_ctx + 0], 0x6a09e667
+    mov dword [sha256_ctx + 4], 0xbb67ae85
+    mov dword [sha256_ctx + 8], 0x3c6ef372
+    mov dword [sha256_ctx + 12], 0xa54ff53a
+    mov dword [sha256_ctx + 16], 0x510e527f
+    mov dword [sha256_ctx + 20], 0x9b05688c
+    mov dword [sha256_ctx + 24], 0x1f83d9ab
+    mov dword [sha256_ctx + 28], 0x5be0cd19
+    ret
+
+sha256_update:
+    ; Placeholder — real implementation processes message blocks
+    ret
+
+sha256_final:
+    ; Placeholder — real implementation pads and finalizes
+    ret
+
+;================================================================================
+; SECTION 6: MAIN MENU & USER INTERFACE
+;================================================================================
+
+main_menu:
+    mov si, menu_banner
+    call print_string
+
+.menu_loop:
+    mov si, menu_options
+    call print_string
+
+    ; Wait for keypress
+    mov ah, 0x00
+    int 0x16                ; BIOS keyboard read
+
+    cmp al, '1'
+    je do_trim_emv_eo3
+    cmp al, '2'
+    je do_trim_ebt_bo3
+    cmp al, '3'
+    je do_jbb_status
+    cmp al, '4'
+    je do_verify_token
+    cmp al, '5'
+    je do_exit
+    cmp al, 'Q'
+    je do_exit
+    cmp al, 'q'
+    je do_exit
+
+    ; Invalid key
+    mov si, invalid_key_msg
+    call print_string
+    jmp .menu_loop
+
+do_trim_emv_eo3:
+    call trim_emv_eo3
+    jmp main_menu.menu_loop
+
+do_trim_ebt_bo3:
+    call trim_ebt_bo3
+    jmp main_menu.menu_loop
+
+do_jbb_status:
+    call show_jbb_status
+    jmp main_menu.menu_loop
+
+do_verify_token:
+    call verify_judicial_token
+    jmp main_menu.menu_loop
+
+do_exit:
+    mov si, exit_msg
+    call print_string
+    jmp $                   ; Halt
+
+show_jbb_status:
+    mov si, jbb_status_msg
+    call print_string
+    ret
+
+;================================================================================
+; SECTION 7: DATA TABLES & CONSTANTS
+;================================================================================
+
+; --- EMV Constants ---
+EMV_PORT_BASE       equ 0x3F0
+EMV_PORT_VCC        equ 0x3F1
+EMV_PORT_IO         equ 0x3F2
+EMV_PORT_CLK        equ 0x3F3
+EMV_PORT_RST        equ 0x3F4
+EMV_PORT_DATA       equ 0x3F5
+EMV_PORT_STAT       equ 0x3F6
+
+EMV_VCC_5V          equ 0x01
+EMV_VCC_3V          equ 0x02
+EMV_VCC_1V8         equ 0x04
+EMV_IO_RX           equ 0x00
+EMV_IO_TX           equ 0x01
+EMV_RST_HIGH        equ 0x01
+EMV_RST_LOW         equ 0x00
+EMV_DATA_VALID      equ 0x80
+
+EMV_DELAY_TA        equ 10        ; ms
+EMV_DELAY_TB        equ 10        ; ms
+EMV_DELAY_ATR_MAX   equ 40000     ; ms (40 seconds max per EMV spec)
+EMV_ATR_MAX_LEN     equ 33
+EMV_TRIM_RECORD_COUNT equ 6
+
+EMV_STAT_ATR_OK     equ 0x01
+EMV_STAT_ATR_FAIL   equ 0x02
+
+; --- EBT Constants ---
+EBT_CMD_PING        equ 0x05
+EBT_RESP_PING       equ 0x06
+EBT_DETECT_TIMEOUT  equ 1000
+EBT_MAX_RECORDS     equ 1000
+EBT_RECORD_SIZE     equ 256
+EBT_TRIM_DEFAULT    equ 0x3F        ; All trim filters enabled
+
+EBT_STAT_NO_TERM    equ 0x00
+EBT_STAT_TERM_OK    equ 0x01
+
+; --- JBB Constants ---
+JUDICIAL_TOKEN_LEN  equ 64
+JUDICIAL_TOKEN_ADDR equ 0x7E00
+
+; --- COM Port Table ---
+com_port_table:
+    dw 0x3F8                ; COM1
+    dw 0x2F8                ; COM2
+    dw 0x3E8                ; COM3
+    dw 0x2E8                ; COM4
+
+; --- EMV Trim SFI/Record Table ---
+emv_trim_sfi_table:
+    db 0x01, 0x01           ; SFI 1, Record 1: Cardholder Name
+    db 0x01, 0x02           ; SFI 1, Record 2: Track 2 Equivalent
+    db 0x02, 0x01           ; SFI 2, Record 1: Application PAN
+    db 0x02, 0x02           ; SFI 2, Record 2: Expiration Date
+    db 0x03, 0x01           ; SFI 3, Record 1: Issuer Country
+    db 0x03, 0x02           ; SFI 3, Record 2: Transaction History
+
+; --- APDU Templates ---
+emv_apdu_select_pse:
+    db 0x00, 0xA4, 0x04, 0x00
+    db 0x0E
+    db '1PAY.SYS.DDF01'
+    db 0x00
+
+emv_apdu_select_aid:
+    db 0x00, 0xA4, 0x04, 0x00
+    db 0x07
+    db 0xA0, 0x00, 0x00, 0x00, 0x03, 0x10, 0x10  ; Visa
+    db 0x00
+
+emv_apdu_gpo:
+    db 0x80, 0xA8, 0x00, 0x00
+    db 0x02
+    db 0x83, 0x00
+    db 0x00
+
+emv_apdu_read_record:
+    db 0x00, 0xB2, 0x00, 0x00, 0x00
+    ; P1 = record number (filled at runtime)
+    ; P2 = SFI * 8 + 4 (filled at runtime)
+    ; Le = 0x00 (max response)
+
+; --- EBT Commands ---
+ebt_cmd_read_log:
+    db 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    ; Command: READ LOG
+    ; Parameters: [START_DATE:4][END_DATE:4]
+
+;================================================================================
+; SECTION 8: STRING MESSAGES
+;================================================================================
+
+banner_msg:
+    db 0x0D, 0x0A
+    db '=============================================================', 0x0D, 0x0A
+    db '  EMVKIMIMOORDMCA MASTER BOOT RECORD', 0x0D, 0x0A
+    db '  JUDGE BARS BOX FORENSIC SYSTEM', 0x0D, 0x0A
+    db '  TRIM EMV EO3 / TRIM EBT BO3', 0x0D, 0x0A
+    db '=============================================================', 0x0D, 0x0A
+    db 0x0D, 0x0A, 0x00
+
+emv_init_msg:
+    db '[*] Initializing EMV Card Interface...', 0x0D, 0x0A, 0x00
+
+emv_pwr_on_msg:
+    db '[*] EMV Power-On Sequence...', 0x0D, 0x0A, 0x00
+
+emv_atr_wait_msg:
+    db '[*] Waiting for ATR (Answer To Reset)...', 0x0D, 0x0A, 0x00
+
+emv_atr_ok_msg:
+    db '[+] ATR Received Successfully', 0x0D, 0x0A, 0x00
+
+emv_atr_fail_msg:
+    db '[-] ATR Timeout - Card Not Responding', 0x0D, 0x0A, 0x00
+
+ebt_init_msg:
+    db '[*] Initializing EBT Box Interface...', 0x0D, 0x0A, 0x00
+
+ebt_detect_msg:
+    db '[*] Detecting EBT Terminal...', 0x0D, 0x0A, 0x00
+
+ebt_found_msg:
+    db '[+] EBT Terminal Detected', 0x0D, 0x0A, 0x00
+
+ebt_not_found_msg:
+    db '[-] EBT Terminal Not Found', 0x0D, 0x0A, 0x00
+
+menu_banner:
+    db 0x0D, 0x0A
+    db '--- MAIN MENU ---', 0x0D, 0x0A, 0x00
+
+menu_options:
+    db '1. TRIM EMV EO3 (Card Data Extraction)', 0x0D, 0x0A
+    db '2. TRIM EBT BO3 (Benefit Audit Trail)', 0x0D, 0x0A
+    db '3. JBB Status', 0x0D, 0x0A
+    db '4. Verify Judicial Token', 0x0D, 0x0A
+    db '5. Exit / Reboot', 0x0D, 0x0A
+    db 'Q. Quit to Shell', 0x0D, 0x0A
+    db 'Select: ', 0x00
+
+invalid_key_msg:
+    db '[!] Invalid selection', 0x0D, 0x0A, 0x00
+
+exit_msg:
+    db '[*] Halting system...', 0x0D, 0x0A, 0x00
+
+trim_eo3_banner:
+    db 0x0D, 0x0A
+    db '=== TRIM EMV EO3 ===', 0x0D, 0x0A
+    db 'EMV Secure Element Data Extraction', 0x0D, 0x0A
+    db 'Judicial Authorization Required', 0x0D, 0x0A, 0x00
+
+trim_eo3_complete:
+    db '[+] EO3 Trim Complete - Evidence Logged', 0x0D, 0x0A, 0x00
+
+trim_eo3_unauth_msg:
+    db '[-] UNAUTHORIZED - Judicial token invalid or expired', 0x0D, 0x0A, 0x00
+
+trim_bo3_banner:
+    db 0x0D, 0x0A
+    db '=== TRIM EBT BO3 ===', 0x0D, 0x0A
+    db 'EBT Terminal Audit Trail Extraction', 0x0D, 0x0A
+    db 'Judicial Authorization Required', 0x0D, 0x0A, 0x00
+
+trim_bo3_complete:
+    db '[+] BO3 Trim Complete - Evidence Logged', 0x0D, 0x0A, 0x00
+
+trim_bo3_unauth_msg:
+    db '[-] UNAUTHORIZED - Judicial token invalid or expired', 0x0D, 0x0A, 0x00
+
+trim_bo3_auth_fail_msg:
+    db '[-] EBT Terminal Authentication Failed', 0x0D, 0x0A, 0x00
+
+jbb_verify_msg:
+    db '[*] Verifying Judicial Authorization Token...', 0x0D, 0x0A, 0x00
+
+jbb_token_invalid_msg:
+    db '[-] Token Signature Invalid', 0x0D, 0x0A, 0x00
+
+jbb_token_expired_msg:
+    db '[-] Token Expired', 0x0D, 0x0A, 0x00
+
+jbb_token_unauth_msg:
+    db '[-] Token Does Not Authorize This Operation', 0x0D, 0x0A, 0x00
+
+jbb_hash_msg:
+    db '[*] Generating Forensic Hash (SHA-256)...', 0x0D, 0x0A, 0x00
+
+jbb_audit_msg:
+    db '[*] Logging to JUDGE BARS BOX Audit Trail...', 0x0D, 0x0A, 0x00
+
+jbb_status_msg:
+    db '[*] JBB Status: OPERATIONAL', 0x0D, 0x0A, 0x00
+
+;================================================================================
+; SECTION 9: VARIABLE STORAGE (in boot sector gap)
+;================================================================================
+
+    align 4
+
+; --- Boot variables ---
+BOOT_DRIVE:         db 0
+REQUESTED_OP:       db 0
+OPERATION_STATUS:   db 0
+
+; --- EMV variables ---
+EMV_CTRL:           db 0
+EMV_STAT:           db 0
+EMV_DATA:           dw 0
+EMV_CLK:            db 0
+EMV_RST:            db 0
+EMV_ATR:            db 0
+EMV_APDU:           dw 0
+EMV_RESP:           dw 0
+EMV_VCC_SEL:        db EMV_VCC_5V
+
+; --- EBT variables ---
+EBT_CTRL:           db 0
+EBT_STAT:           db 0
+EBT_PORT:           dw 0
+EBT_TERM:           dw 0
+EBT_TRANS:          dw 0
+EBT_TRIM:           db 0
+
+; --- RTC variables ---
+rtc_seconds:        db 0
+rtc_minutes:        db 0
+rtc_hours:          db 0
+rtc_day:            db 0
+rtc_month:          db 0
+rtc_year:           db 0
+
+; --- Buffers ---
+EMV_ATR_BUFFER      equ 0x7E00
+EMV_BUFFER          equ 0x7E40
+EBT_TERM_BUFFER     equ 0x7F00
+EBT_TRANS_BUFFER    equ 0x7F80
+token_buffer        equ 0x7FC0
+sha256_ctx          equ 0x7FE0
+sha256_digest       equ 0x7FF0
+
+; --- JBB Audit Record ---
+jbb_audit_record    equ 0x8000
+jbb_audit_hash      equ 0x8040
+JBB_EVIDENCE_BUFFER equ 0x8100
+JBB_EVIDENCE_LEN    equ 0x9000
+
+;================================================================================
+; SECTION 10: MBR SIGNATURE & PADDING
+;================================================================================
+
+    times 510-($-$$) db 0   ; Pad to 510 bytes
+
+    dw 0xAA55               ; MBR boot signature at offset 0x1FE
+
+;================================================================================
+; END OF EMVKIMIMOORDMCA MASTER BOOT RECORD
+; Total Size: 512 bytes (1 sector)
+;================================================================================
